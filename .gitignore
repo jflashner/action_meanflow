@@ -1,4 +1,9 @@
 # Custom
+m_flow
+m_flow/*
+data
+idm
+runs
 wandb
 .vscode
 outputs
