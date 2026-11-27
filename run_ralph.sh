@@ -2,28 +2,26 @@
 
 cd "$(dirname "$0")"
 
-MAX_ITERS=25
+MAX_ITERS=15
 ITER=0
 
 while [ $ITER -lt $MAX_ITERS ]; do
     ITER=$((ITER + 1))
     echo "=================================================="
-    echo "Spawning agy Ralph Loop session #$ITER..."
+    echo "Spawning agy Ralph Loop (100k Finalization) #$ITER..."
     echo "=================================================="
 
-    # Pass the prompt and bypass interactive permission prompts
     cat PROMPT.md | agy --dangerously-skip-permissions
 
-    # Circuit Breaker: Check if the final task is checked off
-    if grep -q "\[x\] \*\*Task 9: Write Final Results Section" PROMPT.md; then
-        echo "✅ All project tasks and results complete. Halting Ralph Loop."
+    if grep -q "\[x\] \*\*Task 7: Rewrite Final Results Section" PROMPT.md; then
+        echo "✅ All 100k-update training, Hybrid ablation, evaluation, and report updates complete."
         if command -v osascript &> /dev/null; then
-            osascript -e 'display notification "MeanFlow project implementation and results are complete." with title "agy Ralph Loop"'
+            osascript -e 'display notification "100k MeanFlow finalization and results are complete." with title "agy Ralph Loop"'
         fi
         break
     fi
 
-    echo "Cycle #$ITER complete. Restarting in 3 seconds to prevent rate limits..."
+    echo "Cycle #$ITER complete. Restarting in 3 seconds..."
     sleep 3
 done
 
