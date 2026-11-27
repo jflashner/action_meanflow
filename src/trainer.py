@@ -1,5 +1,6 @@
 import copy
 from functools import partial
+import json
 from pathlib import Path
 import shutil
 import time
@@ -210,6 +211,19 @@ class Trainer(StateDictMixin):
         self.num_batch_train = CommonTools(0, 0, 0)
         self.num_batch_test = CommonTools(0, 0, 0)
 
+        # Wall-clock cost tracking (underscore-prefixed so StateDictMixin stays backward-compatible with old state.pt)
+        self._cost_path = Path("training_cost.json")
+        self._total_train_sec = 0.0
+        self._total_epoch_sec = 0.0
+        self._total_train_updates = 0
+        self._epoch_cost_history = []
+        if cfg.common.resume and self._cost_path.is_file():
+            cost_data = json.loads(self._cost_path.read_text(encoding="utf-8"))
+            self._total_train_sec = float(cost_data.get("total_train_sec", 0.0))
+            self._total_epoch_sec = float(cost_data.get("total_epoch_sec", 0.0))
+            self._total_train_updates = int(cost_data.get("total_updates", 0))
+            self._epoch_cost_history = list(cost_data.get("per_epoch", []))
+
         if cfg.common.resume:
             self.load_state_checkpoint()
         else:
@@ -266,9 +280,27 @@ class Trainer(StateDictMixin):
                 to_log += self.test_agent()
 
             # Logging
-            to_log.append({"duration": (time.time() - start_time) / 3600})
+            epoch_sec = time.time() - start_time
+            self._total_epoch_sec += epoch_sec
+            train_sec_epoch = sum(
+                d[k] for d in to_log for k in d if k.endswith("/train/wall_sec")
+            )
+            updates_epoch = sum(
+                int(d[k]) for d in to_log for k in d if k.endswith("/train/updates")
+            )
+            self._total_train_sec += train_sec_epoch
+            self._total_train_updates += updates_epoch
+            gpu_hours_total = self._total_train_sec * self._world_size / 3600.0
+            to_log.append(
+                {
+                    "duration": epoch_sec / 3600,
+                    "train_wall_sec_total": self._total_train_sec,
+                    "train_gpu_hours_total": gpu_hours_total,
+                }
+            )
             if self._rank == 0:
                 wandb_log(to_log, self.epoch)
+                self._write_training_cost(epoch_sec, train_sec_epoch, updates_epoch)
             to_log = []
 
             # Checkpointing
@@ -391,6 +423,9 @@ class Trainer(StateDictMixin):
         to_log = []
 
         num_steps = cfg.grad_acc_steps * steps
+        if self._use_cuda:
+            torch.cuda.synchronize()
+        t_train_start = time.perf_counter()
 
         for i in trange(num_steps, desc=f"Training {name}", disable=self._rank > 0):
             if name == "denoiser":
@@ -419,6 +454,19 @@ class Trainer(StateDictMixin):
                     lr_sched.step()
 
             to_log.append(metrics)
+
+        if self._use_cuda:
+            torch.cuda.synchronize()
+        wall_sec = time.perf_counter() - t_train_start
+        updates = max(1, num_steps // cfg.grad_acc_steps)
+        to_log.append(
+            {
+                "wall_sec": wall_sec,
+                "updates": updates,
+                "sec_per_1k_updates": wall_sec / updates * 1000.0,
+                "gpu_hours_epoch": wall_sec * self._world_size / 3600.0,
+            }
+        )
 
         process_confusion_matrices_if_any_and_compute_classification_metrics(to_log)
         to_log = [{f"{name}/train/{k}": v for k, v in d.items()} for d in to_log]
@@ -456,6 +504,35 @@ class Trainer(StateDictMixin):
                 agent_sd.update({f"ema_denoiser.{k}": v for k, v in self.denoiser_ema.state_dict().items()})
             self._keep_agent_copies(agent_sd, self.epoch)
             self._save_info_for_import_script(self.epoch)
+
+    def _write_training_cost(self, epoch_sec: float, train_sec_epoch: float, updates_epoch: int) -> None:
+        sec_per_1k = (train_sec_epoch / updates_epoch * 1000.0) if updates_epoch > 0 else 0.0
+        self._epoch_cost_history.append(
+            {
+                "epoch": self.epoch,
+                "epoch_sec": epoch_sec,
+                "train_sec": train_sec_epoch,
+                "updates": updates_epoch,
+                "sec_per_1k_updates": sec_per_1k,
+                "gpu_hours_epoch": train_sec_epoch * self._world_size / 3600.0,
+            }
+        )
+        mean_sec_per_1k = (
+            self._total_train_sec / self._total_train_updates * 1000.0 if self._total_train_updates > 0 else 0.0
+        )
+        payload = {
+            "world_size": self._world_size,
+            "gpu": torch.cuda.get_device_name(self._device) if self._use_cuda else "cpu",
+            "epochs": self.epoch,
+            "total_updates": self._total_train_updates,
+            "total_train_sec": self._total_train_sec,
+            "total_train_hours": self._total_train_sec / 3600.0,
+            "total_train_gpu_hours": self._total_train_sec * self._world_size / 3600.0,
+            "total_epoch_hours": self._total_epoch_sec / 3600.0,
+            "mean_sec_per_1k_updates": mean_sec_per_1k,
+            "per_epoch": self._epoch_cost_history,
+        }
+        self._cost_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 @torch.no_grad()

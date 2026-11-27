@@ -12,14 +12,16 @@ from collections import defaultdict
 import csv
 import json
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
+from omegaconf import OmegaConf
 
 
 # Fixed color per method (color follows the method, never its rank), plus a marker shape as secondary encoding
 METHOD_STYLE = {
     "wm_edm": ("EDM (DIAMOND)", "#2a78d6", "o"),
+    "wm_edm_distill": ("EDM distilled (1-step)", "#5b9bd5", "*"),
     "wm_fm": ("Flow matching", "#eb6834", "s"),
     "wm_shortcut": ("Shortcut", "#1baf7a", "^"),
     "wm_meanflow": ("MeanFlow", "#eda100", "D"),
@@ -35,15 +37,32 @@ COLUMNS = [
     ("next_frame", "lpips"),
     ("rollout", "psnr_mean16"),
     ("rollout", "psnr_mean50"),
+    ("rollout", "psnr_mean300"),
     ("rollout", "psnr_t100"),
+    ("rollout", "psnr_t300"),
     ("rollout", "lpips_mean50"),
+    ("rollout", "lpips_mean300"),
+    ("rollout", "fvd_16"),
+    ("rollout", "fvd_32"),
     ("rollout", "delta_psnr_mean16"),
     ("rollout", "delta_psnr_mean50"),
     ("idm", "real_actions"),
     ("idm", "random_actions"),
     ("idm", "gt"),
+    ("idm16", "real_actions"),
+    ("idm16", "random_actions"),
+    ("idm16", "gt"),
+    ("speed", "median_ms"),
+    ("speed", "p95_ms"),
     ("speed", "ms_per_frame"),
     ("speed", "fps"),
+    ("speed", "peak_memory_mib"),
+    ("speed", "rel_time_vs_edm1"),
+    ("train", "total_hours"),
+    ("train", "gpu_hours"),
+    ("train", "sec_per_1k_updates"),
+    ("train", "overhead_vs_edm_pct"),
+    ("train", "overhead_vs_mf_pct"),
 ]
 
 
@@ -55,11 +74,52 @@ def style(method: str):
     return METHOD_STYLE[method][1:] if method in METHOD_STYLE else OTHER_STYLE
 
 
+def _load_training_cost(seed_dir: Path) -> Dict[str, Optional[float]]:
+    cost_path = seed_dir / "training_cost.json"
+    if cost_path.is_file():
+        data = json.loads(cost_path.read_text(encoding="utf-8"))
+        return {
+            "total_hours": data.get("total_train_hours"),
+            "gpu_hours": data.get("total_train_gpu_hours"),
+            "sec_per_1k_updates": data.get("mean_sec_per_1k_updates"),
+        }
+
+    metrics_path = seed_dir / "metrics.jsonl"
+    if not metrics_path.is_file():
+        return {"total_hours": None, "gpu_hours": None, "sec_per_1k_updates": None}
+
+    durations = []
+    with metrics_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if "duration" in row:
+                durations.append(float(row["duration"]))
+    if not durations:
+        return {"total_hours": None, "gpu_hours": None, "sec_per_1k_updates": None}
+
+    total_hours = float(sum(durations))
+    total_updates = None
+    cfg_path = seed_dir / "config" / "trainer.yaml"
+    if cfg_path.is_file():
+        cfg = OmegaConf.load(cfg_path)
+        tr = cfg.denoiser.training
+        n_ep = len(durations)
+        total_updates = int(tr.steps_first_epoch) + max(0, n_ep - 1) * int(tr.steps_per_epoch)
+    sec_per_1k = (total_hours * 3600.0 / total_updates * 1000.0) if total_updates else None
+    return {
+        "total_hours": total_hours,
+        "gpu_hours": total_hours,  # single-node fallback if world_size unknown
+        "sec_per_1k_updates": sec_per_1k,
+    }
+
+
 def load(runs_root: Path, eval_name: str) -> List[dict]:
     records = []
     for path in sorted(runs_root.glob(f"*/*/seed*/eval/{eval_name}.json")):
         method, game, seed = path.parts[-5], path.parts[-4], path.parts[-3]
+        seed_dir = path.parents[1]
         res = json.loads(path.read_text(encoding="utf-8"))
+        train_cost = _load_training_cost(seed_dir)
         for nfe, r in res["nfe"].items():
             values = {}
             for section, key in COLUMNS:
@@ -67,9 +127,15 @@ def load(runs_root: Path, eval_name: str) -> List[dict]:
                     v = r["rollout"]["summary"].get(key)
                 elif section == "idm":
                     v = r["rollout"].get("idm_accuracy", {}).get(key)
+                elif section == "idm16":
+                    v = r["rollout"].get("idm_accuracy_16", {}).get(key)
+                elif section == "train":
+                    v = train_cost.get(key)
                 else:
                     v = r.get(section, {}).get(key)
                 values[f"{section}/{key}"] = v
+            if values.get("speed/median_ms") is None:
+                values["speed/median_ms"] = values.get("speed/ms_per_frame")
             records.append(
                 {
                     "method": method,
@@ -81,6 +147,48 @@ def load(runs_root: Path, eval_name: str) -> List[dict]:
                     "gpu": res.get("gpu"),
                 }
             )
+
+    # Fill relative inference latency (vs 1-step EDM) and relative training overhead per game
+    games = sorted({r["game"] for r in records})
+    for game in games:
+        edm1_lat = [
+            r["values"]["speed/median_ms"]
+            for r in records
+            if r["game"] == game and r["method"] == "wm_edm" and r["nfe"] == 1 and r["values"]["speed/median_ms"] is not None
+        ]
+        if not edm1_lat:
+            edm1_lat = [
+                r["values"]["speed/median_ms"]
+                for r in records
+                if r["game"] == game and r["method"] == "wm_edm_distill" and r["nfe"] == 1 and r["values"]["speed/median_ms"] is not None
+            ]
+        edm1_ms = float(np.mean(edm1_lat)) if edm1_lat else None
+
+        edm_train = [
+            r["values"]["train/sec_per_1k_updates"]
+            for r in records
+            if r["game"] == game and r["method"] == "wm_edm" and r["values"]["train/sec_per_1k_updates"] is not None
+        ]
+        mf_train = [
+            r["values"]["train/sec_per_1k_updates"]
+            for r in records
+            if r["game"] == game and r["method"] == "wm_meanflow" and r["values"]["train/sec_per_1k_updates"] is not None
+        ]
+        edm_1k = float(np.mean(edm_train)) if edm_train else None
+        mf_1k = float(np.mean(mf_train)) if mf_train else None
+
+        for r in records:
+            if r["game"] != game:
+                continue
+            lat = r["values"]["speed/median_ms"]
+            if r["values"].get("speed/rel_time_vs_edm1") is None and edm1_ms and lat is not None:
+                r["values"]["speed/rel_time_vs_edm1"] = lat / edm1_ms
+            t1k = r["values"]["train/sec_per_1k_updates"]
+            if t1k is not None:
+                if edm_1k:
+                    r["values"]["train/overhead_vs_edm_pct"] = (t1k / edm_1k - 1.0) * 100.0
+                if mf_1k:
+                    r["values"]["train/overhead_vs_mf_pct"] = (t1k / mf_1k - 1.0) * 100.0
     return records
 
 
@@ -122,14 +230,25 @@ def write_tables(groups: Dict, out: Path) -> None:
         writer.writeheader()
         writer.writerows(rows)
 
+    with (out / "results.json").open("w", encoding="utf-8") as f:
+        json.dump(rows, f, indent=2)
+
     md_keys = [
-        ("next_frame/psnr", "PSNR (1 frame)"),
-        ("next_frame/lpips", "LPIPS (1 frame)"),
-        ("rollout/psnr_mean50", "PSNR (rollout, 50)"),
-        ("rollout/psnr_t100", "PSNR @100"),
+        ("next_frame/psnr", "PSNR (1f)"),
+        ("next_frame/lpips", "LPIPS (1f)"),
+        ("rollout/psnr_mean300", "P300"),
+        ("rollout/lpips_mean50", "L50"),
+        ("rollout/lpips_mean300", "L300"),
+        ("rollout/fvd_16", "FVD-16"),
+        ("rollout/fvd_32", "FVD-32"),
         ("rollout/delta_psnr_mean16", "ΔPSNR (16)"),
-        ("idm/random_actions", "IDM acc (random a)"),
+        ("idm/random_actions", "IDM acc (rand)"),
+        ("speed/median_ms", "Med ms"),
+        ("speed/p95_ms", "p95 ms"),
         ("speed/fps", "FPS"),
+        ("speed/peak_memory_mib", "Mem (MiB)"),
+        ("speed/rel_time_vs_edm1", "Rel vs EDM1"),
+        ("train/sec_per_1k_updates", "s/1k upd"),
     ]
     lines = []
     for game in sorted({r["game"] for r in rows}):

@@ -75,11 +75,17 @@ class FlowDenoiser(WorldModelDenoiser):
 
     # Network
 
+    def _format_interval(self, h: Tensor) -> Tensor:
+        """Map dyadic shortcut step sizes to log2 scale (like EDM's log(sigma)/4) so small step sizes stay separated."""
+        if self.cfg.objective == "shortcut":
+            return torch.log2(h.clamp(min=self.min_step)) / 4.0
+        return h
+
     def predict_u(
         self, z: Tensor, t: Tensor, h: Tensor, obs: Tensor, act: Tensor, ctx_level: Optional[Tensor] = None
     ) -> Tensor:
         rescaled_obs = obs / self.cfg.sigma_data
-        out = self.inner_model(z, t, rescaled_obs, act, extra_conds(h, ctx_level))
+        out = self.inner_model(z, t, rescaled_obs, act, extra_conds(self._format_interval(h), ctx_level))
         if self.cfg.parameterization == "x":
             return (z - out) / add_dims(t.clamp(min=self.cfg.t_eps), z.ndim)
         return out

@@ -29,7 +29,7 @@ from torch import Tensor
 from data import Dataset
 from models.diffusion import make_denoiser, make_sampler, sampler_config_with_steps, WorldModelDenoiser
 from utils import extract_state_dict, get_path_agent_ckpt
-from wm_metrics import frame_metrics, LPIPS, next_frame_metrics, psnr, rollout, sample_segments
+from wm_metrics import compute_fvd, frame_metrics, FVD, LPIPS, next_frame_metrics, psnr, rollout, sample_segments
 
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
@@ -51,7 +51,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--idm", type=Path, default=None, help="Inverse dynamics model checkpoint (train_idm.py).")
     parser.add_argument("--no-lpips", action="store_true")
+    parser.add_argument("--no-fvd", action="store_true")
     parser.add_argument("--no-speed", action="store_true")
+    parser.add_argument("--speed-iters", type=int, default=100)
+    parser.add_argument("--edm1-ms", type=float, default=None, help="Reference 1-step EDM median latency (ms) for relative time.")
     parser.add_argument("--num-gifs", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--name", type=str, default=None, help="Output name (default: derived from the options).")
@@ -93,6 +96,7 @@ def evaluate_rollouts(
     seed: int,
     num_gifs: int,
     gif_dir: Optional[Path],
+    fvd_fn: Optional[FVD] = None,
 ) -> Dict:
     n = denoiser.cfg.inner_model.num_steps_conditioning
     device = denoiser.device
@@ -102,6 +106,8 @@ def evaluate_rollouts(
 
     curves: Dict[str, List[Tensor]] = {}
     idm_correct: Dict[str, List[Tensor]] = {}
+    gt_videos: List[Tensor] = []
+    gen_videos: List[Tensor] = []
     for i in range(0, obs.size(0), batch_size):
         o = obs[i : i + batch_size].to(device)
         a = act[i : i + batch_size].to(device)
@@ -114,6 +120,10 @@ def evaluate_rollouts(
         for k, v in frame_metrics(gen, gt, lpips_fn).items():
             curves.setdefault(k, []).append(v.cpu())
         curves.setdefault("psnr_random_actions", []).append(psnr(gen_rand, gt).cpu())
+
+        if fvd_fn is not None:
+            gt_videos.append(gt.cpu())
+            gen_videos.append(gen.cpu())
 
         if idm is not None:
             for key, frames, actions in (("gt", gt, a), ("real_actions", gen, a), ("random_actions", gen_rand, a_rand)):
@@ -134,9 +144,23 @@ def evaluate_rollouts(
         for t in (16, 50, horizon):
             if t <= horizon:
                 summary[f"{k}_mean{t}"] = v[:t].mean().item()
+
+    if fvd_fn is not None:
+        gt_cat = torch.cat(gt_videos, dim=0)
+        gen_cat = torch.cat(gen_videos, dim=0)
+        for clip_len in (16, 32):
+            fvd_val = compute_fvd(gt_cat, gen_cat, fvd_fn, clip_len=clip_len)
+            if fvd_val is not None:
+                summary[f"fvd_{clip_len}"] = fvd_val
+
     out = {"summary": summary, "curves": {k: v.tolist() for k, v in mean_curves.items()}}
     if idm is not None:
-        out["idm_accuracy"] = {k: torch.cat(v).float().mean().item() for k, v in idm_correct.items()}
+        cat_idm = {k: torch.cat(v).float() for k, v in idm_correct.items()}
+        out["idm_accuracy"] = {k: v.mean().item() for k, v in cat_idm.items()}
+        if horizon >= 16:
+            out["idm_accuracy_16"] = {k: v[:, :16].mean().item() for k, v in cat_idm.items()}
+        if horizon >= 50:
+            out["idm_accuracy_50"] = {k: v[:, :50].mean().item() for k, v in cat_idm.items()}
     return out
 
 
@@ -164,7 +188,14 @@ def save_gifs(gt: Tensor, gen: Tensor, gen_rand: Tensor, gif_dir: Path, scale: i
 
 
 @torch.no_grad()
-def measure_speed(denoiser: WorldModelDenoiser, sampler_cfg, obs: Tensor, act: Tensor, iters: int = 100) -> Dict:
+def measure_speed(
+    denoiser: WorldModelDenoiser,
+    sampler_cfg,
+    obs: Tensor,
+    act: Tensor,
+    iters: int = 100,
+    edm1_ms: Optional[float] = None,
+) -> Dict:
     n = denoiser.cfg.inner_model.num_steps_conditioning
     sampler = make_sampler(denoiser, sampler_cfg)
     o, a = obs[:1, :n].to(denoiser.device), act[:1, :n].to(denoiser.device)
@@ -172,12 +203,33 @@ def measure_speed(denoiser: WorldModelDenoiser, sampler_cfg, obs: Tensor, act: T
     for _ in range(10):
         sampler.sample(o, a)
     sync()
-    t0 = time.perf_counter()
+    if o.is_cuda:
+        torch.cuda.reset_peak_memory_stats(o.device)
+
+    latencies_ms = []
     for _ in range(iters):
+        sync()
+        t0 = time.perf_counter()
         sampler.sample(o, a)
-    sync()
-    ms = (time.perf_counter() - t0) / iters * 1000
-    return {"ms_per_frame": ms, "fps": 1000 / ms}
+        sync()
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    arr = np.asarray(latencies_ms, dtype=np.float64)
+    mean_ms = float(np.mean(arr))
+    median_ms = float(np.median(arr))
+    p95_ms = float(np.percentile(arr, 95))
+    peak_memory_mib = float(torch.cuda.max_memory_allocated(o.device) / (1024**2)) if o.is_cuda else 0.0
+    out = {
+        "ms_per_frame": mean_ms,
+        "median_ms": median_ms,
+        "p95_ms": p95_ms,
+        "fps": 1000.0 / mean_ms,
+        "fps_median": 1000.0 / median_ms,
+        "peak_memory_mib": peak_memory_mib,
+    }
+    if edm1_ms is not None and edm1_ms > 0:
+        out["rel_time_vs_edm1"] = median_ms / edm1_ms
+    return out
 
 
 def main() -> None:
@@ -193,16 +245,27 @@ def main() -> None:
     dataset = Dataset(args.data_dir / args.split, f"{args.split}_dataset", cache_in_ram=True)
     dataset.load_from_default_path()
     assert dataset.num_episodes > 0, f"Empty dataset at {args.data_dir / args.split}"
+
+    next_frame_batch = sample_segments(dataset, args.num_next_frame, n + 1, seed=args.seed)
+    horizon = min(args.horizon, int(max(dataset.lengths)) - n)
+    rollout_batch = sample_segments(dataset, args.num_rollouts, n + horizon, seed=args.seed + 1)
+
+    # Measure inference latency & peak GPU memory before loading auxiliary evaluation models (LPIPS/FVD/IDM)
+    speed_by_nfe = {}
+    if not args.no_speed:
+        for nfe in nfes:
+            cfg_nfe = sampler_config_with_steps(sampler_cfg, nfe)
+            speed_by_nfe[nfe] = measure_speed(
+                denoiser, cfg_nfe, rollout_batch.obs, rollout_batch.act, iters=args.speed_iters, edm1_ms=args.edm1_ms
+            )
+
     lpips_fn = None if args.no_lpips else LPIPS.create(device)
+    fvd_fn = None if args.no_fvd else FVD.create(device)
     idm = None
     if args.idm is not None:
         from train_idm import load_idm
 
         idm = load_idm(args.idm, device)
-
-    next_frame_batch = sample_segments(dataset, args.num_next_frame, n + 1, seed=args.seed)
-    horizon = min(args.horizon, int(max(dataset.lengths)) - n)
-    rollout_batch = sample_segments(dataset, args.num_rollouts, n + horizon, seed=args.seed + 1)
 
     name = args.name or f"{args.split}_{'ema' if prefix == 'ema_denoiser' else 'raw'}_h{horizon}"
     out_dir = args.run_dir / "eval"
@@ -219,6 +282,15 @@ def main() -> None:
         "num_next_frame": args.num_next_frame,
         "num_rollouts": args.num_rollouts,
         "horizon": horizon,
+        "protocol": {
+            "seed": args.seed,
+            "num_next_frame": args.num_next_frame,
+            "num_rollouts": args.num_rollouts,
+            "horizon": horizon,
+            "lpips_backbone": "alex" if lpips_fn is not None else None,
+            "fvd_backbone": "r3d_18_kinetics400" if fvd_fn is not None else None,
+            "speed_iters": args.speed_iters if not args.no_speed else None,
+        },
         "gpu": torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
         "nfe": {},
     }
@@ -231,14 +303,15 @@ def main() -> None:
         res["rollout"] = evaluate_rollouts(
             denoiser, cfg_nfe, rollout_batch.obs, rollout_batch.act, horizon, num_actions, args.batch_size,
             lpips_fn, idm, args.seed, args.num_gifs, out_dir / f"{name}_gifs_nfe{nfe}" if args.num_gifs > 0 else None,
+            fvd_fn=fvd_fn,
         )
         s = res["rollout"]["summary"]
-        print("rollout:", {k: round(v, 3) for k, v in s.items() if k.startswith(("psnr_t", "delta_psnr_t", "psnr_mean"))})
+        print("rollout:", {k: round(v, 3) for k, v in s.items() if k.startswith(("psnr_t", "delta_psnr_t", "psnr_mean", "lpips_mean", "fvd_"))})
         if "idm_accuracy" in res["rollout"]:
             print("IDM accuracy:", res["rollout"]["idm_accuracy"])
-        if not args.no_speed:
-            res["speed"] = measure_speed(denoiser, cfg_nfe, rollout_batch.obs, rollout_batch.act)
-            print("speed:", res["speed"])
+        if nfe in speed_by_nfe:
+            res["speed"] = speed_by_nfe[nfe]
+            print("speed:", {k: round(v, 3) for k, v in res["speed"].items()})
         results["nfe"][str(nfe)] = res
 
     out_dir.mkdir(parents=True, exist_ok=True)

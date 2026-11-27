@@ -7,6 +7,7 @@ All frames are in [-1, 1], with shape (..., c, h, w).
 from typing import Dict, List, Optional, Sequence, Union
 
 import numpy as np
+from scipy import linalg
 import torch
 from torch import Tensor
 import torch.nn.functional as F
@@ -92,6 +93,95 @@ def frame_metrics(
         if lpips_fn is not None:
             out.setdefault("lpips", []).append(lpips_fn(p, t))
     return {k: torch.cat(v).reshape(shape) for k, v in out.items()}
+
+
+class FVD:
+    """Kinetics-400 R3D-18 feature extractor for Fréchet Video Distance (FVD)."""
+
+    _MEAN = (0.43216, 0.394666, 0.37645)
+    _STD = (0.22803, 0.22145, 0.216989)
+
+    def __init__(self, device: torch.device) -> None:
+        from torchvision.models.video import r3d_18, R3D_18_Weights
+
+        net = r3d_18(weights=R3D_18_Weights.DEFAULT)
+        net.fc = torch.nn.Identity()
+        self.net = net.to(device).eval()
+        self.device = device
+        self.mean = torch.tensor(self._MEAN, device=device).view(1, 3, 1, 1, 1)
+        self.std = torch.tensor(self._STD, device=device).view(1, 3, 1, 1, 1)
+
+    @classmethod
+    def create(cls, device: torch.device) -> Optional["FVD"]:
+        try:
+            return cls(device)
+        except Exception as e:
+            print(f"FVD disabled ({e.__class__.__name__}: {e})")
+            return None
+
+    @torch.no_grad()
+    def extract_features(self, videos: Tensor, batch_size: int = 32) -> np.ndarray:
+        """Extract (N, 512) embeddings from videos of shape (N, T, C, H, W) in [-1, 1]."""
+        feats = []
+        n, t, c, h, w = videos.shape
+        for i in range(0, n, batch_size):
+            clip = videos[i : i + batch_size].to(self.device, dtype=torch.float32)
+            clip = clip.add(1.0).div(2.0).clamp(0.0, 1.0)
+            b = clip.size(0)
+            if (h, w) != (112, 112):
+                clip = F.interpolate(
+                    clip.reshape(b * t, c, h, w),
+                    size=(112, 112),
+                    mode="bilinear",
+                    align_corners=False,
+                ).reshape(b, t, c, 112, 112)
+            clip = clip.permute(0, 2, 1, 3, 4)  # (B, C, T, H, W)
+            clip = (clip - self.mean) / self.std
+            feats.append(self.net(clip).cpu().numpy())
+        return np.concatenate(feats, axis=0)
+
+
+def frechet_distance(real_feats: np.ndarray, gen_feats: np.ndarray, eps: float = 1e-6) -> float:
+    """Compute Fréchet distance between two sets of feature vectors (N, D)."""
+    real_feats = np.asarray(real_feats, dtype=np.float64)
+    gen_feats = np.asarray(gen_feats, dtype=np.float64)
+    mu1 = np.mean(real_feats, axis=0)
+    mu2 = np.mean(gen_feats, axis=0)
+    sigma1 = np.cov(real_feats, rowvar=False) if real_feats.shape[0] > 1 else np.zeros((real_feats.shape[1], real_feats.shape[1]))
+    sigma2 = np.cov(gen_feats, rowvar=False) if gen_feats.shape[0] > 1 else np.zeros((gen_feats.shape[1], gen_feats.shape[1]))
+
+    diff = mu1 - mu2
+    covmean, _ = linalg.sqrtm(sigma1 @ sigma2, disp=False)
+    if not np.isfinite(covmean).all():
+        offset = np.eye(sigma1.shape[0]) * eps
+        covmean, _ = linalg.sqrtm((sigma1 + offset) @ (sigma2 + offset), disp=False)
+    if np.iscomplexobj(covmean):
+        if not np.allclose(np.diagonal(covmean).imag, 0, atol=1e-3):
+            covmean = covmean.real
+        else:
+            covmean = covmean.real
+    tr_covmean = float(np.trace(covmean))
+    return float(diff.dot(diff) + np.trace(sigma1) + np.trace(sigma2) - 2.0 * tr_covmean)
+
+
+def compute_fvd(
+    real_videos: Tensor,
+    gen_videos: Tensor,
+    fvd_fn: FVD,
+    clip_len: int,
+    batch_size: int = 32,
+) -> Optional[float]:
+    """Compute FVD over non-overlapping `clip_len`-frame clips extracted from `(N, T, C, H, W)` rollouts."""
+    t_total = real_videos.size(1)
+    num_clips = t_total // clip_len
+    if num_clips == 0:
+        return None
+    usable = num_clips * clip_len
+    real_clips = real_videos[:, :usable].reshape(-1, clip_len, *real_videos.shape[2:])
+    gen_clips = gen_videos[:, :usable].reshape(-1, clip_len, *gen_videos.shape[2:])
+    real_feats = fvd_fn.extract_features(real_clips, batch_size=batch_size)
+    gen_feats = fvd_fn.extract_features(gen_clips, batch_size=batch_size)
+    return frechet_distance(real_feats, gen_feats)
 
 
 # Test data
