@@ -18,6 +18,7 @@ dataset
 __pycache__/
 *.py[cod]
 *$py.class
+results/final/logs
 
 # Jupyter Notebook
 .ipynb_checkpoints
