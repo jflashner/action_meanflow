@@ -91,7 +91,7 @@ for GAME in Boxing Breakout; do
 done
 ```
 
-### 3. Train all models (31k updates)
+### 3. Train all models (100k updates)
 
 ```bash
 for GAME in Boxing Breakout; do
@@ -99,7 +99,7 @@ for GAME in Boxing Breakout; do
         OMP_NUM_THREADS=4 ./m_flow/bin/python src/main.py +experiment=$EXP \
             env.train.id=${GAME}NoFrameskip-v4 static_dataset.path=$PWD/data/$GAME \
             hydra.run.dir=runs/$EXP/$GAME/seed1 common.devices=all common.seed=1 \
-            training.num_final_epochs=31 wandb.mode=disabled
+            training.num_final_epochs=100 wandb.mode=disabled
     done
 
     # Distill 3-step EDM teacher -> 1-step EDM student
@@ -107,7 +107,7 @@ for GAME in Boxing Breakout; do
         env.train.id=${GAME}NoFrameskip-v4 static_dataset.path=$PWD/data/$GAME \
         distill.teacher_run_dir=$PWD/runs/wm_edm/$GAME/seed1 \
         hydra.run.dir=runs/wm_edm_distill/$GAME/seed1 common.devices=all common.seed=1 \
-        training.num_final_epochs=31 wandb.mode=disabled
+        training.num_final_epochs=100 wandb.mode=disabled
 done
 ```
 
