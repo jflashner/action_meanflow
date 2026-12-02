@@ -1,0 +1,19 @@
+# @package _global_
+# Hybrid MeanFlow: combines Self Forcing (self-generated context rollouts) with
+# GameNGen-style Gaussian noise augmentation of the context frames.
+defaults:
+  - wm_meanflow
+
+agent:
+  denoiser:
+    context_noise_max: 0.7
+    context_noise_prob: 1.0
+    context_noise_inference: 0.0
+
+denoiser:
+  training:
+    self_forcing:
+      prob: 0.5
+      rollout_steps: 4
+      num_steps: 1
+      start_after_steps: 20000

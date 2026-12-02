@@ -3,7 +3,7 @@
 Generate Figure 2: Multi-trajectory Qualitative Rollout Grids (t = 1, 5, 10, 25, 50, 100, 300)
 for Boxing and Breakout comparing Ground Truth, EDM (3-step), EDM (1-step),
 Distilled EDM (1-step), MeanFlow (1-step), MeanFlow + Context Noise (1-step),
-and MeanFlow + Self Forcing (1-step).
+MeanFlow + Self Forcing (1-step), and MeanFlow + Hybrid (SF + CtxNoise, 1-step).
 
 Usage:
   CUDA_VISIBLE_DEVICES=0 ./m_flow/bin/python scripts/generate_rollout_grids.py --game Boxing --traj-ids 5 59
@@ -41,6 +41,7 @@ MODELS: List[Tuple[str, str, int]] = [
     ("wm_meanflow", "MeanFlow (1-step)", 1),
     ("wm_meanflow_ctxnoise", "MeanFlow + Ctx Noise (1-step)", 1),
     ("wm_meanflow_selfforcing", "MeanFlow + Self Forcing (1-step)", 1),
+    ("wm_meanflow_sf_ctxnoise", "MeanFlow + Hybrid\n(SF + CtxNoise, 1-step)", 1),
 ]
 
 
@@ -113,7 +114,7 @@ def generate_for_game(game: str, traj_ids: List[int], seed: int = 0) -> None:
         total_rows, num_cols,
         height_ratios=height_ratios,
         hspace=0.08, wspace=0.06,
-        left=0.21, right=0.985, top=0.93, bottom=0.02
+        left=0.22, right=0.985, top=0.935, bottom=0.02
     )
 
     for traj_pos, traj_idx in enumerate(traj_ids):

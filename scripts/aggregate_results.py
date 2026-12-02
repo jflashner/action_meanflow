@@ -28,6 +28,7 @@ METHOD_STYLE = {
     "wm_meanflow_xpred": ("MeanFlow x-pred", "#e87ba4", "v"),
     "wm_meanflow_selfforcing": ("MeanFlow + self-forcing", "#008300", "P"),
     "wm_meanflow_ctxnoise": ("MeanFlow + context noise", "#6250d6", "X"),
+    "wm_meanflow_sf_ctxnoise": ("MeanFlow + Hybrid (SF + CtxNoise)", "#c026d3", "H"),
 }
 OTHER_STYLE = ("#6b6a63", "o")
 
