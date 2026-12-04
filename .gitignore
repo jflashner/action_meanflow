@@ -1,4 +1,9 @@
 # Custom
+m_flow
+m_flow/*
+data
+idm
+runs
 wandb
 .vscode
 outputs
@@ -13,6 +18,7 @@ dataset
 __pycache__/
 *.py[cod]
 *$py.class
+results/final/logs
 
 # Jupyter Notebook
 .ipynb_checkpoints

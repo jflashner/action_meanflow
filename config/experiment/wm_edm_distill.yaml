@@ -1,0 +1,22 @@
+# @package _global_
+# Distill a trained 3-step EDM teacher into a 1-step EDM student on the same static dataset and U-Net.
+defaults:
+  - _wm_common
+  - override /agent/denoiser: edm
+  - override /sampler: edm
+
+world_model_env:
+  diffusion_sampler:
+    num_steps_denoising: 1
+
+evaluation:
+  generation:
+    nfe: [1]
+
+distill:
+  teacher_run_dir: ???  # path to trained 3-step EDM run directory (must contain config/trainer.yaml and checkpoints/)
+  teacher_epoch: -1
+  teacher_weights: ema  # ema | raw
+  teacher_num_steps: 3
+  init_from_teacher: True
+  loss_space: model_output  # model_output | x0 (equivalent up to constant c_out^2 for fixed sigma_max)
